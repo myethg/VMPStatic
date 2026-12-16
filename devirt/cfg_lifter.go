@@ -53,15 +53,27 @@ func LiftFunction(img *pe.Image, cand CandidateFunc, cache *LUTCache) (*IRFunc, 
 	if img == nil {
 		return nil, fmt.Errorf("devirt.LiftFunction: nil PE image")
 	}
+	return LiftFunctionWithVMP(img, img.ClassifyVMP(), cand, cache)
+}
+
+// LiftFunctionWithVMP performs worklist-based CFG lifting using a pre-classified
+// VMPSectionInfo (essential after unpack/IAT repair has restored EntryPoint to OEP
+// and moved Import/IAT directories out of randomized VMP sections like .7Je / .'O%).
+func LiftFunctionWithVMP(img *pe.Image, vmpInfo pe.VMPSectionInfo, cand CandidateFunc, cache *LUTCache) (*IRFunc, error) {
+	if img == nil {
+		return nil, fmt.Errorf("devirt.LiftFunction: nil PE image")
+	}
 	if cache == nil {
 		cache = NewLUTCache()
+	}
+	if len(vmpInfo.VMPIndices) == 0 {
+		vmpInfo = img.ClassifyVMP()
 	}
 
 	arena := NewExprArena()
 	fn := NewIRFunc(cand.EntryRVA, cand.Kind, img.Is64, arena)
 	fn.Complete = true // cleared if any reachable block hits an unknown/unsafe exit
 
-	vmpInfo := img.ClassifyVMP()
 	entryState, err := NewFuncExecState(img, vmpInfo, cand, arena, cache)
 	if err != nil {
 		fn.MarkIncomplete(fmt.Sprintf("init exec state failed: %v", err))

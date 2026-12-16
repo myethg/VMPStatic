@@ -190,7 +190,7 @@ func filterCandidates(img *pe.Image, vmpInfo pe.VMPSectionInfo, cands []Candidat
 
 func processCandidate(img *pe.Image, origMem []byte, vmpInfo pe.VMPSectionInfo, cand CandidateFunc, cache *LUTCache, verbose bool) *CompiledFunc {
 	cf := &CompiledFunc{}
-	fn, err := LiftFunction(img, cand, cache)
+	fn, err := LiftFunctionWithVMP(img, vmpInfo, cand, cache)
 	if err != nil || fn == nil {
 		if fn == nil {
 			fn = &IRFunc{
