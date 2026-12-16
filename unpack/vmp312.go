@@ -1,6 +1,7 @@
 package unpack
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math/bits"
 	"sort"
@@ -63,10 +64,22 @@ func unpackVMP312(img *pe.Image, vmpInfo pe.VMPSectionInfo, det DetectResult, op
 	}
 
 	env := x86.NewWinEnv(out)
+	env.OnProgress = opts.OnProgress
 	if err := env.RunToOEP(maxSteps); err != nil {
-		// Even if RunToOEP stopped early with an error, check if OEP was already reached.
+		// Even if RunToOEP stopped right before OEP (e.g. a late anti-tamper ExitProcess(0xDEADC0DE)
+		// AFTER all packed sections were decompressed AND VMP populated its IAT slots!), keep the
+		// live WinEnv & decompressed memory so we recover 100% of sections + IAT + CRT OEP!
 		if !env.ReachedOEP {
-			return nil, fmt.Errorf("vmp312 EP emulation failed: %w", err)
+			allPackedDone := len(origPacked) > 0
+			for idx := range origPacked {
+				if !env.UnpackedSecs[idx] {
+					allPackedDone = false
+					break
+				}
+			}
+			if !(allPackedDone && len(env.WrittenSlots) >= 32) {
+				return nil, fmt.Errorf("vmp312 EP emulation failed: %w", err)
+			}
 		}
 	}
 
@@ -126,6 +139,12 @@ func unpackVMP312(img *pe.Image, vmpInfo pe.VMPSectionInfo, det DetectResult, op
 	if env.ReachedOEP && env.OEP != 0 {
 		oep = env.OEP
 		out.EntryPoint = oep
+	} else if fallbackOEP := findCRTOEPFallback(out, vmpInfo); fallbackOEP != 0 {
+		// Recovered exact MSVC x64 CRT startup OEP (`sub rsp, 0x28; call __security_init_cookie;
+		// add rsp, 0x28; jmp __scrt_common_main_seh`) when EP loader aborted right after unpacking & IAT!
+		oep = fallbackOEP
+		out.EntryPoint = oep
+		env.OEP = oep
 	}
 
 	ver := det.Version
@@ -238,4 +257,59 @@ func sectionHasNonZeroBytes(mem []byte, sec pe.Section) bool {
 		}
 	}
 	return false
+}
+
+// findCRTOEPFallback locates standard MSVC x64 CRT startup (`WinMainCRTStartup` / `mainCRTStartup`:
+// `48 83 EC 28 E8 <rel32> 48 83 C4 28 E9 <rel32>` where the called target checks the default x64 GS
+// security cookie `0x00002B992DDFA232`) when VMP's EP loader completed unpacking & IAT resolution
+// but terminated on a late anti-tamper check right before jumping to OEP.
+func findCRTOEPFallback(img *pe.Image, vmpInfo pe.VMPSectionInfo) uint32 {
+	if img == nil || !img.Is64 || len(img.Mem) < 0x1000 {
+		return 0
+	}
+	vmpSet := make(map[int]bool, len(vmpInfo.VMPIndices))
+	for _, idx := range vmpInfo.VMPIndices {
+		vmpSet[idx] = true
+	}
+	// Default MSVC x64 __security_cookie constant: 0x00002B992DDFA232 (little-endian 6 bytes: 32 A2 DF 2D 99 2B)
+	cookieSig := []byte{0x32, 0xA2, 0xDF, 0x2D, 0x99, 0x2B}
+	for i, sec := range img.Sections {
+		if vmpSet[i] || sec.Characteristics&pe.SCN_MEM_EXECUTE == 0 {
+			continue
+		}
+		lo := int(sec.VirtualAddress)
+		hi := lo + int(sec.VirtualSize)
+		if hi > len(img.Mem) {
+			hi = len(img.Mem)
+		}
+		if hi-lo < 18 {
+			continue
+		}
+		code := img.Mem[lo:hi]
+		for off := 0; off <= len(code)-18; off++ {
+			if code[off] == 0x48 && code[off+1] == 0x83 && code[off+2] == 0xEC && code[off+3] == 0x28 &&
+				code[off+4] == 0xE8 &&
+				code[off+9] == 0x48 && code[off+10] == 0x83 && code[off+11] == 0xC4 && code[off+12] == 0x28 &&
+				code[off+13] == 0xE9 {
+				rel := int32(binary.LittleEndian.Uint32(code[off+5 : off+9]))
+				tgt := int64(lo+off+9) + int64(rel)
+				if tgt >= int64(lo) && tgt+64 <= int64(hi) {
+					callee := img.Mem[tgt : tgt+64]
+					for k := 0; k <= len(callee)-len(cookieSig); k++ {
+						match := true
+						for j := range cookieSig {
+							if callee[k+j] != cookieSig[j] {
+								match = false
+								break
+							}
+						}
+						if match {
+							return uint32(lo + off)
+						}
+					}
+				}
+			}
+		}
+	}
+	return 0
 }

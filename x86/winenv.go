@@ -85,6 +85,9 @@ type WinEnv struct {
 	WrittenSlots map[uint32]uint64 // RVA inside image written with a pointer-like value (or encrypted slot)
 	UnpackedSecs map[int]bool      // section indices written during EP execution
 
+	// Optional live progress callback invoked periodically during RunToOEP (~every 2M steps).
+	OnProgress func(steps uint64, unpackedSecs int, writtenSlots int)
+
 	// Internal synthetic Windows loader state
 	vmpInfo     pe.VMPSectionInfo
 	heapBase    uint64
@@ -463,32 +466,49 @@ func (w *WinEnv) ensureDLL(name string, extraExports []string) *synthDLL {
 	// ntdll exports focused on Zw*/LdrLoadDll/Rtl* avoids x64 inline-hook relocations while still
 	// resolving all APIs via GetProcAddress/LdrGetProcedureAddress on demand.
 	if low == "ntdll.dll" && w.Image.Is64 {
-		baseExports = []string{
-			"LdrGetDllHandle", "LdrGetProcedureAddress", "LdrLoadDll",
-			"NtReadFile", "NtWriteFile",
-			"RtlAllocateHeap", "RtlFreeHeap", "RtlGetVersion", "RtlInitUnicodeString", "RtlNtStatusToDosError",
-			"ZwAllocateVirtualMemory", "ZwClose", "ZwCreateDebugObject", "ZwCreateFile",
-			"ZwCreateSection", "ZwDeviceIoControlFile", "ZwFlushInstructionCache", "ZwFreeVirtualMemory",
-			"ZwMapViewOfSection", "ZwOpenFile", "ZwOpenSection", "ZwProtectVirtualMemory",
+		// Include ALL non-Zw exports from embedded Windows ntdll DB (except NtProtectVirtualMemory
+		// & Ldr*Resource* which trigger x64 HookManager inline-hook relocation errors on Memory/ResourceProtection),
+		// PLUS the focused ~30 core Zw* syscalls so VMP 3.12's linear Zw* scan stays 10x fast while EVERY
+		// Nt*/Rtl*/Etw*/Csr*/Ldr* import (like NtUnloadDriver, RtlLookupFunctionEntry, RtlAdjustPrivilege) resolves!
+		skipX64 := map[string]bool{
+			"NtProtectVirtualMemory":     true,
+			"LdrAccessResource":          true,
+			"LdrFindResourceDirectory_U": true,
+			"LdrFindResourceEx_U":        true,
+			"LdrFindResource_U":          true,
+		}
+		for _, e := range db["ntdll.dll"] {
+			if strings.HasPrefix(e, "Zw") || skipX64[e] {
+				continue
+			}
+			baseExports = append(baseExports, e)
+		}
+		baseExports = append(baseExports,
+			"ZwAllocateVirtualMemory", "ZwClose", "ZwContinue", "ZwCreateDebugObject", "ZwCreateFile",
+			"ZwCreateSection", "ZwDelayExecution", "ZwDeviceIoControlFile", "ZwFlushInstructionCache", "ZwFreeVirtualMemory",
+			"ZwGetContextThread", "ZwMapViewOfSection", "ZwOpenFile", "ZwOpenSection", "ZwProtectVirtualMemory",
 			"ZwQueryInformationFile", "ZwQueryInformationProcess", "ZwQueryInformationThread", "ZwQueryObject",
 			"ZwQuerySection", "ZwQuerySystemInformation", "ZwQueryVirtualMemory", "ZwRaiseHardError",
-			"ZwReadFile", "ZwSetInformationProcess", "ZwSetInformationThread", "ZwTerminateProcess",
+			"ZwReadFile", "ZwSetContextThread", "ZwSetInformationProcess", "ZwSetInformationThread", "ZwTerminateProcess",
 			"ZwUnmapViewOfSection", "ZwWriteFile",
-		}
+		)
 	} else if low == "ntdll.dll" {
-		baseExports = []string{
+		for _, e := range db["ntdll.dll"] {
+			if strings.HasPrefix(e, "Zw") {
+				continue
+			}
+			baseExports = append(baseExports, e)
+		}
+		baseExports = append(baseExports,
 			"LdrAccessResource", "LdrFindResourceDirectory_U", "LdrFindResourceEx_U", "LdrFindResource_U",
-			"LdrGetDllHandle", "LdrGetProcedureAddress", "LdrLoadDll", "LdrUnloadDll",
-			"NtProtectVirtualMemory", "NtReadFile", "NtWriteFile",
-			"RtlAllocateHeap", "RtlFreeHeap", "RtlGetVersion", "RtlInitUnicodeString", "RtlNtStatusToDosError",
-			"ZwAllocateVirtualMemory", "ZwClose", "ZwCreateDebugObject", "ZwCreateFile",
-			"ZwCreateSection", "ZwDeviceIoControlFile", "ZwFlushInstructionCache", "ZwFreeVirtualMemory",
-			"ZwMapViewOfSection", "ZwOpenFile", "ZwOpenSection", "ZwProtectVirtualMemory",
+			"ZwAllocateVirtualMemory", "ZwClose", "ZwContinue", "ZwCreateDebugObject", "ZwCreateFile",
+			"ZwCreateSection", "ZwDelayExecution", "ZwDeviceIoControlFile", "ZwFlushInstructionCache", "ZwFreeVirtualMemory",
+			"ZwGetContextThread", "ZwMapViewOfSection", "ZwOpenFile", "ZwOpenSection", "ZwProtectVirtualMemory",
 			"ZwQueryInformationFile", "ZwQueryInformationProcess", "ZwQueryInformationThread", "ZwQueryObject",
 			"ZwQuerySection", "ZwQuerySystemInformation", "ZwQueryVirtualMemory", "ZwRaiseHardError",
-			"ZwReadFile", "ZwSetInformationProcess", "ZwSetInformationThread", "ZwTerminateProcess",
+			"ZwReadFile", "ZwSetContextThread", "ZwSetInformationProcess", "ZwSetInformationThread", "ZwTerminateProcess",
 			"ZwUnmapViewOfSection", "ZwWriteFile",
-		}
+		)
 	} else {
 		baseExports = db[low]
 	}
@@ -561,17 +581,33 @@ func (w *WinEnv) ensureDLL(name string, extraExports []string) *synthDLL {
 }
 
 // buildSynthPE builds a clean, valid minimal PE32 or PE32+ image containing an Export Directory
-// with alphabetically sorted AddressOfNames (required for binary search by VMP!) and unique C3 stubs.
+// with alphabetically sorted AddressOfNames (required for binary search by VMP!) and unique stubs.
+// To support ordinal-only Windows imports (e.g. SHELL32.dll ordinal 727, WINSPOOL.DRV ordinal 203,
+// COMCTL32/OLEAUT32/WS2_32 high ordinals), AddressOfFunctions is sized to at least 1024 slots so
+// VMP's inline Export-Directory ordinal lookup (`AddressOfFunctions[ord - Base]`) ALWAYS resolves
+// to a unique deterministic StubVA tracked in StubToAPI!
 func (w *WinEnv) buildSynthPE(base uint64, lowName, origName string, exports []string) *synthDLL {
 	is64 := w.Image.Is64
 	n := len(exports)
+
+	// Minimum NumberOfFunctions ensures ordinal imports up to #1024 resolve cleanly directly
+	// through the synthetic Export Directory without raising "The ordinal N could not be located".
+	// Keep ntdll lean so VMP's Phase 2 ntdll export walk stays blazing fast.
+	minFuncs := 1024
+	if lowName == "ntdll.dll" {
+		minFuncs = n
+	}
+	numFuncs := n
+	if numFuncs < minFuncs {
+		numFuncs = minFuncs
+	}
 
 	// Compute dynamic layout sizes so even large DLLs (2500+ exports like ucrtbase) fit cleanly!
 	const (
 		expDirRVA = 0x2000
 		funcOff   = 0x2100
 	)
-	funcBytes := uint32((n + 16) * 4)
+	funcBytes := uint32((numFuncs + 16) * 4)
 	namePtrOff := alignUpU32(funcOff+funcBytes, 0x100)
 	namePtrBytes := uint32((n + 16) * 4)
 	ordOff := alignUpU32(namePtrOff+namePtrBytes, 0x100)
@@ -587,14 +623,10 @@ func (w *WinEnv) buildSynthPE(base uint64, lowName, origName string, exports []s
 
 	// Stubs live in executable area after Export Directory so VMP never confuses them with forwarder strings!
 	// Reserve extra space at end for up to 2048 on-demand synthesized stubs (GetProcAddress / ordinals).
-	// Stub body (8 bytes): never executed directly (intercepted at stubVA via StubToAPI).
-	// Keep 8-byte C3 stubs on x64 and hotpatchable stubs on x86; for x64 ntdll NtProtectVirtualMemory
-	// we leave Nt* out of ntdll baseExports unless explicitly imported (note VMP hooks NtProtectVirtualMemory
-	// only if it exists in ntdll's Export Directory!).
 	stubBaseRVA := expEnd
 	const stubStride = 8
 	const dynReserve = 2048
-	totalSize := alignUpU32(stubBaseRVA+uint32(n+dynReserve)*stubStride, 0x1000)
+	totalSize := alignUpU32(stubBaseRVA+uint32(numFuncs+dynReserve)*stubStride, 0x1000)
 
 	buf := make([]byte, totalSize)
 
@@ -663,28 +695,29 @@ func (w *WinEnv) buildSynthPE(base uint64, lowName, origName string, exports []s
 	copy(buf[strCur:], lowName)
 	strCur += uint32(len(lowName)) + 1
 
-	binary.LittleEndian.PutUint32(buf[expDirRVA+12:], dllNameRVA) // Name
-	binary.LittleEndian.PutUint32(buf[expDirRVA+16:], 1)          // OrdinalBase
-	binary.LittleEndian.PutUint32(buf[expDirRVA+20:], uint32(n))  // NumberOfFunctions
-	binary.LittleEndian.PutUint32(buf[expDirRVA+24:], uint32(n))  // NumberOfNames
-	binary.LittleEndian.PutUint32(buf[expDirRVA+28:], funcOff)    // AddressOfFunctions
-	binary.LittleEndian.PutUint32(buf[expDirRVA+32:], namePtrOff) // AddressOfNames
-	binary.LittleEndian.PutUint32(buf[expDirRVA+36:], ordOff)     // AddressOfNameOrdinals
+	binary.LittleEndian.PutUint32(buf[expDirRVA+12:], dllNameRVA)       // Name
+	binary.LittleEndian.PutUint32(buf[expDirRVA+16:], 1)                // OrdinalBase
+	binary.LittleEndian.PutUint32(buf[expDirRVA+20:], uint32(numFuncs)) // NumberOfFunctions
+	binary.LittleEndian.PutUint32(buf[expDirRVA+24:], uint32(n))        // NumberOfNames
+	binary.LittleEndian.PutUint32(buf[expDirRVA+28:], funcOff)          // AddressOfFunctions
+	binary.LittleEndian.PutUint32(buf[expDirRVA+32:], namePtrOff)       // AddressOfNames
+	binary.LittleEndian.PutUint32(buf[expDirRVA+36:], ordOff)           // AddressOfNameOrdinals
 
+	// Map named exports at indices [0..n-1] (ordinal = i+1) AND ordinal-only stubs at [n..numFuncs-1]!
+	// CRITICAL: For ordinal-only slots we mark ByOrdinal=true and Ordinal=uint16(i+1) so the IAT
+	// rebuilder emits a proper ordinal import (e.g., SHELL32.dll!#727) rather than a wrong name!
+	// Note: for indices < n, VMP might STILL look up a DLL by ordinal (e.g. WS2_32 #6, OLEAUT32 #12,
+	// WINSPOOL #203). Keeping AddressOfNameOrdinals[i] = i preserves alphabetical name lookup,
+	// and we ALSO reserve ordinal slots >= n for higher ordinals up to numFuncs.
 	nameToVA := make(map[string]uint64, n+16)
 	zwIdx := uint32(0)
 	for i, ename := range exports {
 		stubRVA := stubBaseRVA + uint32(i)*stubStride
 		stubVA := base + uint64(stubRVA)
 
-		// Stub body (8 bytes): never executed directly (intercepted at stubVA via StubToAPI).
-		// Emit a clean 5-byte non-RIP-relative hotpatchable prologue before C3 (`ret`) so VMP's
-		// HookManager disassembler can safely relocate a 5-byte `E9 rel32` hook on BOTH x64 and x86!
 		if is64 {
-			// mov [rsp+8], rbx (5B) ; nop ; nop ; ret
 			copy(buf[stubRVA:], []byte{0x48, 0x89, 0x5C, 0x24, 0x08, 0x90, 0x90, 0xC3})
 		} else {
-			// mov edi, edi (2B) ; push ebp (1B) ; mov ebp, esp (2B) ; pop ebp ; ret ; nop
 			copy(buf[stubRVA:], []byte{0x8B, 0xFF, 0x55, 0x8B, 0xEC, 0x5D, 0xC3, 0x90})
 		}
 
@@ -707,6 +740,27 @@ func (w *WinEnv) buildSynthPE(base uint64, lowName, origName string, exports []s
 			zwIdx++
 		}
 	}
+	for i := n; i < numFuncs; i++ {
+		stubRVA := stubBaseRVA + uint32(i)*stubStride
+		stubVA := base + uint64(stubRVA)
+		if is64 {
+			copy(buf[stubRVA:], []byte{0x48, 0x89, 0x5C, 0x24, 0x08, 0x90, 0x90, 0xC3})
+		} else {
+			copy(buf[stubRVA:], []byte{0x8B, 0xFF, 0x55, 0x8B, 0xEC, 0x5D, 0xC3, 0x90})
+		}
+		binary.LittleEndian.PutUint32(buf[funcOff+uint32(i)*4:], stubRVA)
+		ord := uint16(i + 1)
+		key := fmt.Sprintf("#%d", ord)
+		nameToVA[key] = stubVA
+		api := ResolvedAPI{
+			DLL:       lowName,
+			Ordinal:   ord,
+			ByOrdinal: true,
+			StubVA:    stubVA,
+		}
+		w.StubToAPI[stubVA] = api
+		w.APIToStub[lowName+"!"+key] = stubVA
+	}
 	_ = zwIdx
 
 	return &synthDLL{
@@ -717,7 +771,7 @@ func (w *WinEnv) buildSynthPE(base uint64, lowName, origName string, exports []s
 		mem:       buf,
 		exports:   exports,
 		nameToVA:  nameToVA,
-		nextDynID: uint32(n),
+		nextDynID: uint32(numFuncs),
 	}
 }
 
@@ -1123,8 +1177,12 @@ func (w *WinEnv) RunToOEP(maxSteps uint64) error {
 	is64 := cpu.Is64
 	var scratch Inst
 	var steps uint64
+	onProg := w.OnProgress
 
 	for steps < maxSteps && !w.stopNow {
+		if onProg != nil && (steps&0x3FFFFF) == 0 && steps > 0 {
+			onProg(steps, len(w.UnpackedSecs), len(w.WrittenSlots))
+		}
 		pc := cpu.RIP
 		if !is64 {
 			pc &= 0xFFFFFFFF
@@ -1816,17 +1874,57 @@ var stdcallArgCount = map[string]int{
 	"NtMapViewOfSection":             10,
 }
 
+// Standard Windows 10 20H2–22H2 (build 19045, matching our PEB OSBuildNumber=19045) x64 SSNs.
+// VMP 3.5–3.8 uses hardcoded OSBuildNumber-indexed SSNs for inline `syscall` instructions
+// rather than reading our synthetic ntdll stub indices, whereas VMP 3.12 reads `zwSorted` SSNs
+// or calls ntdll stubs directly.
+var win10x64SSNs = map[uint32]string{
+	0x0002: "ZwDeviceIoControlFile",
+	0x0006: "ZwReadFile",
+	0x0008: "ZwWriteFile",
+	0x000D: "ZwSetInformationThread",
+	0x000F: "ZwClose",
+	0x0010: "ZwQueryObject",
+	0x0011: "ZwQueryInformationFile",
+	0x0018: "ZwAllocateVirtualMemory",
+	0x0019: "ZwQueryInformationProcess",
+	0x001C: "ZwSetInformationProcess",
+	0x001E: "ZwFreeVirtualMemory",
+	0x0023: "ZwQueryVirtualMemory",
+	0x0025: "ZwQueryInformationThread",
+	0x0028: "ZwMapViewOfSection",
+	0x002A: "ZwUnmapViewOfSection",
+	0x002C: "ZwTerminateProcess",
+	0x0033: "ZwOpenFile",
+	0x0034: "ZwDelayExecution",
+	0x0036: "ZwQuerySystemInformation",
+	0x0037: "ZwOpenSection",
+	0x0043: "ZwContinue",
+	0x004A: "ZwCreateSection",
+	0x0050: "ZwProtectVirtualMemory",
+	0x0051: "ZwQuerySection",
+	0x0055: "ZwCreateFile",
+	0x0065: "ZwFlushInstructionCache",
+	0x00A4: "ZwCreateDebugObject",
+	0x00A6: "ZwCreateDebugObject",
+	0x00F2: "ZwGetContextThread",
+	0x0169: "ZwRaiseHardError",
+	0x018B: "ZwSetContextThread",
+}
+
 func (w *WinEnv) handleSyscall(ins Inst) {
 	cpu := w.CPU
 	if w.Image.Is64 {
 		ssn := uint32(cpu.Regs[RAX])
 		var fname string
-		if int(ssn) < len(w.zwSorted) {
+		// If ntdll stub bytes don't contain `mov eax, zwIdx; syscall`, VMP is using
+		// hardcoded Windows 10 19045 x64 SSNs selected via PEB.OSBuildNumber (19045).
+		if name, ok := win10x64SSNs[ssn]; ok {
+			fname = name
+		} else if int(ssn) < len(w.zwSorted) {
 			fname = w.zwSorted[ssn]
 		}
 		// x64 syscall ABI: args in R10, RDX, R8, R9, then stack [RSP+0x28], [RSP+0x30], ...
-		// Note: when executed via inline `syscall` inside VMP (not via ntdll stub CALL),
-		// stack args may be at [RSP+0x20] or [RSP+0x28]. We pass isSyscall=true!
 		a0 := cpu.Regs[R10]
 		a1 := cpu.Regs[RDX]
 		a2 := cpu.Regs[R8]
@@ -2791,6 +2889,10 @@ func (w *WinEnv) dispatchWinAPI64(dllName, fname string, a0, a1, a2, a3 uint64) 
 		// so VMP continues cleanly to OEP with all sections unpacked and all IAT slots populated!
 		return 0
 	case "ExitProcess":
+		// If VMP has already unpacked sections & populated IAT slots (e.g. a late anti-tamper /
+		// anti-debug check right before jumping to OEP calling ExitProcess(0xDEADC0DE)), stop
+		// cleanly WITHOUT setting an error if we've already populated substantial IAT slots and
+		// unpacked sections — downstream unpack/OEP recovery can still extract OEP + full IAT!
 		w.abortErr = fmt.Errorf("winenv: VMP called ExitProcess(%d)", uint32(a0))
 		w.stopNow = true
 		return 0

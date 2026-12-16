@@ -26,6 +26,8 @@ type Options struct {
 	FilterRVAs  []uint32 // optional specific function RVAs to target
 	Workers     int      // parallel goroutines (default runtime.NumCPU())
 	Verbose     bool
+	// Optional live progress callback invoked as each candidate finishes (done, total, verified, patched, lastRVA, kind).
+	OnProgress func(done, total, verified, patched int, rva uint32, kind FuncKind)
 }
 
 // Result summarizes a devirt.Run execution over a PE image.
@@ -96,6 +98,8 @@ func Run(img *pe.Image, vmpInfo pe.VMPSectionInfo, opts Options) (*Result, error
 	close(jobs)
 
 	var wg sync.WaitGroup
+	var progMu sync.Mutex
+	var doneCount, verCount int
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
@@ -103,6 +107,16 @@ func Run(img *pe.Image, vmpInfo pe.VMPSectionInfo, opts Options) (*Result, error
 			for j := range jobs {
 				cf := processCandidate(img, origMem, vmpInfo, j.cand, cache, opts.Verbose)
 				compiled[j.idx] = cf
+				if opts.OnProgress != nil {
+					progMu.Lock()
+					doneCount++
+					if cf != nil && cf.Verified {
+						verCount++
+					}
+					d, v := doneCount, verCount
+					progMu.Unlock()
+					opts.OnProgress(d, len(cands), v, 0, j.cand.EntryRVA, j.cand.Kind)
+				}
 			}
 		}()
 	}

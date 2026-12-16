@@ -11,6 +11,7 @@ import (
 type Options struct {
 	MaxEPSteps uint64 // default 3_000_000_000 (DefaultMaxEPSteps)
 	Verbose    bool
+	OnProgress func(steps uint64, unpackedSecs int, writtenSlots int)
 }
 
 // Result holds the unpacked in-memory PE image, detected VMP metadata, recovered OEP,
