@@ -1,0 +1,7 @@
+# Compiled binaries
+/vmpstatic
+/vmpstatic.exe
+/VMPStatic
+/VMPStatic.exe
+*.unpacked.exe
+*_unpacked.exe
