@@ -174,8 +174,10 @@ type cliConfig struct {
 	outputPath       string
 	noIAT            bool
 	enableDevirt     bool
+	noEmbedAnalysis  bool
 	devirtDumpPath   string
 	devirtPseudoPath string
+	idaScriptPath    string
 	devirtAsm        bool
 	devirtFuncs      []uint32
 	keepVMP          bool
@@ -193,8 +195,10 @@ func printUsage() {
 
 %sFlags:%s
   %s--no-iat%s                 Skip automatic IAT and OEP repair (enabled by default)
-  %s--devirt%s                 Enable static auto-devirtualizer / de-mutator (.devirt patching + auto .c pseudocode)
+  %s--devirt%s                 Enable static auto-devirtualizer / de-mutator (.devirt + .decmpl + .pseudo + .c + IDA .py)
+  %s--no-embed%s               Do not embed .decmpl / .pseudo analysis sections into the output PE
   %s--devirt-pseudo <path>%s   Write IDA/Hex-Rays-style C pseudocode to <path> ('-' for stdout; auto-saved with --devirt)
+  %s--ida-script <path>%s      Write IDAPython annotation script to <path> (auto-saved with --devirt)
   %s--devirt-dump <path>%s     Write lifted VMIL SSA IR report to <path> ('-' for stdout)
   %s--devirt-asm%s             Print disassembled native code for devirtualized functions
   %s--devirt-funcs <rvas>%s    Comma-separated hex function RVAs to target (e.g. 0x1000,0x1030)
@@ -207,7 +211,7 @@ func printUsage() {
 `,
 		cBold+cWhite, cReset,
 		cBold+cWhite, cReset,
-		cCyan, cReset, cCyan, cReset, cCyan, cReset, cCyan, cReset, cCyan, cReset, cCyan, cReset,
+		cCyan, cReset, cCyan, cReset, cCyan, cReset, cCyan, cReset, cCyan, cReset, cCyan, cReset, cCyan, cReset, cCyan, cReset,
 		cCyan, cReset, cCyan, cReset, cCyan, cReset, cCyan, cReset, cCyan, cReset, cCyan, cReset)
 }
 
@@ -227,6 +231,16 @@ func parseCLI(args []string) (*cliConfig, error) {
 			cfg.noIAT = true
 		case arg == "--devirt":
 			cfg.enableDevirt = true
+		case arg == "--no-embed":
+			cfg.noEmbedAnalysis = true
+		case arg == "--ida-script":
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("--ida-script requires a path argument")
+			}
+			i++
+			cfg.idaScriptPath = args[i]
+		case strings.HasPrefix(arg, "--ida-script="):
+			cfg.idaScriptPath = strings.TrimPrefix(arg, "--ida-script=")
 		case arg == "--devirt-asm":
 			cfg.devirtAsm = true
 		case arg == "--keep-vmp":
@@ -328,6 +342,16 @@ func defaultPseudoPath(outPE string) string {
 		}
 	}
 	return outPE + "_devirt.c"
+}
+
+func defaultIDAScriptPath(outPE string) string {
+	lower := strings.ToLower(outPE)
+	for _, ext := range []string{".exe", ".dll", ".sys"} {
+		if strings.HasSuffix(lower, ext) {
+			return outPE[:len(outPE)-len(ext)] + "_ida.py"
+		}
+	}
+	return outPE + "_ida.py"
 }
 
 func parseHexRVAs(s string) ([]uint32, error) {
@@ -568,6 +592,21 @@ func main() {
 					cGreen+cBold, devirtRes.Patched, cReset,
 					cDim+time.Since(tDevirt).Round(time.Millisecond).String()+cReset))
 
+			// Embed non-intrusive analysis sections (.decmpl recompiled shadow code + .pseudo C pseudocode)
+			// directly into the PE so IDA/Ghidra & AI tools have everything self-contained in one binary
+			// without touching runtime execution!
+			var decmplRVA, pseudoRVA uint32
+			var shadowOffsets map[uint32]uint32
+			var shadowCount int
+			if cfg.enableDevirt && !cfg.noEmbedAnalysis && devirtRes.Discovered > 0 {
+				decmplRVA, pseudoRVA, shadowOffsets, shadowCount = devirt.EmbedAnalysisSections(workImg, devirtRes)
+				if decmplRVA != 0 || pseudoRVA != 0 {
+					ui.Info("EMBED", cCyan, fmt.Sprintf("Injected PE analysis sections: .decmpl @ 0x%X (%d shadow funcs) │ .pseudo @ 0x%X (%s, non-exec)",
+						workImg.ImageBase+uint64(decmplRVA), shadowCount,
+						workImg.ImageBase+uint64(pseudoRVA), formatBytes(int64(len(devirtRes.PseudocodeText)))))
+				}
+			}
+
 			// Emit Hex-Rays / IDA-style C pseudocode automatically whenever --devirt or --devirt-pseudo is used!
 			pseudoPath := cfg.devirtPseudoPath
 			if pseudoPath == "" && cfg.enableDevirt && devirtRes.Discovered > 0 {
@@ -584,6 +623,21 @@ func main() {
 					ui.Info("PSEUDO", cGreen, fmt.Sprintf("Wrote IDA-style C pseudocode to %s%s%s (%s, %d funcs)",
 						cWhite, pseudoPath, cReset, formatBytes(int64(len(devirtRes.PseudocodeText))), devirtRes.Lifted))
 				}
+			}
+
+			// Emit IDAPython helper script to import all comments + name every .decmpl shadow function in IDA Pro!
+			idaPath := cfg.idaScriptPath
+			if idaPath == "" && cfg.enableDevirt && devirtRes.Discovered > 0 {
+				idaPath = defaultIDAScriptPath(cfg.outputPath)
+			}
+			if idaPath != "" && len(devirtRes.Funcs) > 0 {
+				script := devirt.FormatIDAPythonScript(devirtRes.Funcs, workImg, stubNames, decmplRVA, shadowOffsets)
+				if werr := os.WriteFile(idaPath, []byte(script), 0644); werr != nil {
+					fmt.Fprintf(os.Stderr, "%s[ERROR]%s Writing IDA script %q: %v\n", cBold+cRed, cReset, idaPath, werr)
+					os.Exit(1)
+				}
+				ui.Info("IDA PY", cMagenta, fmt.Sprintf("Wrote IDAPython script to %s%s%s (%d annotations, %d .decmpl funcs)",
+					cWhite, idaPath, cReset, devirtRes.Lifted, shadowCount))
 			}
 
 			if cfg.devirtDumpPath != "" {

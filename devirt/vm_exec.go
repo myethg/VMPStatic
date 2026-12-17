@@ -179,10 +179,10 @@ type BlockTrace struct {
 const (
 	execStackBase64 = uint64(0x0000007000000000)
 	execStackBase32 = uint64(0x00180000)
-	execStackSize   = 0x10000 // 64 KiB flat stack
+	execStackSize   = 0x40000 // 256 KiB flat stack (handles large MSVC __chkstk frames cleanly!)
 	execArgBufOff   = 0x1000  // pointer-arg scratch buffer inside stack region (safe non-VSP low area)
-	execArgBufLen   = 0x2000
-	execInitSPOff   = 0xE800 // room for stack args above InitSP (+0x1800) and VM stack below (-0xB800)
+	execArgBufLen   = 0x4000
+	execInitSPOff   = 0x3E000 // room for stack args above InitSP (+0x2000) and large C++ + VM stack below (-0x39000)
 	execRetSent64   = uint64(0x000000DEADBEEF00)
 	execRetSent32   = uint64(0xDEADBEE0)
 )
@@ -648,6 +648,26 @@ func (s *ExecState) ExtractVMOutRegs() [16]ExprID {
 func (s *ExecState) isVMPVA(va uint64) bool {
 	idx := s.Img.SectionOfVA(va)
 	return idx >= 0 && s.VMPSet[idx]
+}
+
+// isChkstkHelper detects MSVC x64/x86 `__chkstk` stack-probe helpers (`sub rsp, 0x10; mov [rsp], r10; ... gs:[0x10]`)
+// which preserve all registers (especially RAX holding frame size for `sub rsp, rax` right after the call).
+func (s *ExecState) isChkstkHelper(va uint64) bool {
+	if s.Img == nil || !s.Is64 || !s.Img.InImage(va) {
+		return false
+	}
+	rva := uint32(va - s.Img.ImageBase)
+	b, ok := s.Img.ReadBytesRVA(rva, 32)
+	if !ok || len(b) < 28 {
+		return false
+	}
+	// Classic MSVC x64 __chkstk signature:
+	//   48 83 EC 10          sub rsp, 0x10
+	//   4C 89 14 24          mov [rsp], r10
+	//   4C 89 5C 24 08       mov [rsp+8], r11
+	return b[0] == 0x48 && b[1] == 0x83 && b[2] == 0xEC && b[3] == 0x10 &&
+		b[4] == 0x4C && b[5] == 0x89 && b[6] == 0x14 && b[7] == 0x24 &&
+		b[8] == 0x4C && b[9] == 0x89 && b[10] == 0x5C && b[11] == 0x24 && b[12] == 0x08
 }
 
 // isIATSlotVA returns true if va addresses a PE Import Address Table slot (e.g. inside .vmpiat/.idata).
@@ -1997,6 +2017,17 @@ func (s *ExecState) TraceBlock(maxSteps int) *BlockTrace {
 
 		// 5. Handle control-flow terminators that split CFG blocks.
 		switch inst.Op {
+		case x86.OpSYSCALL:
+		// Direct inline `syscall` instruction (used in VMP anti-debug / spoofer direct syscalls).
+		// Model as an opaque syscall returning an unknown value in RAX so CFG lifting continues!
+		s.writeReg(x86.RAX, 8, SymVal{Conc: 0, Sym: s.Arena.Const(64, 0)})
+		s.PC = nextPC
+
+	case x86.OpINT3, x86.OpUD2:
+			// MSVC/VMP unreachable noreturn trap (e.g. __fastfail / failed security cookie / throw).
+			// Terminate this dead trap path cleanly as ExitRet so it doesn't poison the entire CFG!
+			return finish(ExitRet, nil)
+
 		case x86.OpJCC:
 			target := uint64(int64(nextPC) + inst.Ops[0].Disp)
 			condSym := s.evalCCSym(inst.CC)
@@ -2065,6 +2096,14 @@ func (s *ExecState) TraceBlock(maxSteps int) *BlockTrace {
 			// or (c) we haven't entered VM yet on a Virt/Ultra entry stub — EXCEPT indirect IAT calls!
 			isLocalStub := !isMemIAT && (targetConc == nextPC || s.isVMPVA(targetConc) || s.InVM || (isVirtLike && s.HandlerCount == 0 && s.isVMPVA(pc)))
 			if !isLocalStub {
+				// Fast-path recognize MSVC x64 `__chkstk` (`sub rsp, 0x10; mov [rsp], r10; ...; mov r11, gs:[0x10]`):
+				// __chkstk preserves EVERY GPR (including RAX!) and simply probes stack pages. Treating it as a no-op
+				// preserves RAX for the immediately following `sub rsp, rax` so large-frame C++ functions don't corrupt RSP!
+				if isDirect && s.isChkstkHelper(targetConc) {
+					s.PC = nextPC
+					s.TotalSteps++
+					continue
+				}
 				return s.emitCallExit(tr, nextPC, targetConc, indAddr, indVal, isDirect)
 			}
 			s.pushSym(SymVal{Conc: nextPC, Sym: s.Arena.Const(s.WordBits, nextPC)})
@@ -3449,6 +3488,16 @@ func (s *ExecState) stepDual(inst x86.Inst, pc, nextPC uint64) error {
 		x86.OpPXOR, x86.OpPOR, x86.OpPAND, x86.OpPANDN, x86.OpLDMXCSR, x86.OpSTMXCSR:
 		// Basic SSE concrete preservation for VMP junk/save-restore & C++ scalar float/mem copies.
 		s.stepBasicSSE(inst, nextPC, addrSz)
+		s.PC = nextPC
+
+	case x86.OpSYSCALL:
+		// Direct inline `syscall` instruction (used in VMP anti-debug / spoofer direct syscalls).
+		// Model as an opaque syscall returning an unknown value in RAX so CFG lifting continues!
+		s.writeReg(x86.RAX, 8, SymVal{Conc: 0, Sym: s.Arena.Const(64, 0)})
+		s.PC = nextPC
+
+	case x86.OpINT3, x86.OpUD2:
+		// Handled cleanly as a trap terminator in TraceBlock.
 		s.PC = nextPC
 
 	default:

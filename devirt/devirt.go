@@ -157,9 +157,74 @@ func Run(img *pe.Image, vmpInfo pe.VMPSectionInfo, opts Options) (*Result, error
 		res.Patched = patchedCount
 	}
 
+	// Append lifted-but-unverified complete functions into a separate non-patched `.decmpl`
+	// (read-only/executable analysis) section OR let `--devirt` patch verified ones into `.devirt`
+	// while embedding unverified complete native code into `.decmpl` + readable C pseudocode into `.pseudo`!
 	res.ReportText = FormatReport(irFuncs, img)
 	res.PseudocodeText = FormatPseudocode(irFuncs, img, opts.StubNames)
 	return res, nil
+}
+
+// EmbedAnalysisSections appends two non-intrusive analysis sections to img (NEVER patching
+// original `.text`, so runtime execution is 100% untouched!):
+//  1. `.decmpl` (CODE|READ|EXEC): compiled native x64/x86 machine code for every COMPLETE
+//     function that wasn't already patched into `.devirt`, so you can jump straight to it in
+//     IDA Pro / Ghidra and press F5 for native decompilation!
+//  2. `.pseudo` (INITIALIZED_DATA|READ, non-executable): embeds the complete UTF-8 C
+//     pseudocode text directly inside the PE binary so the binary itself is self-contained for
+//     AI / static analysis tools!
+//
+// Returns (decmplRVA, pseudoRVA, shadowOffsets[origEntryRVA]->offsetInDecmpl, shadowCount).
+func EmbedAnalysisSections(img *pe.Image, res *Result) (decmplRVA, pseudoRVA uint32, shadowOffsets map[uint32]uint32, shadowCount int) {
+	if img == nil || res == nil {
+		return 0, 0, nil, 0
+	}
+	shadowOffsets = make(map[uint32]uint32)
+
+	// Collect all complete unpatched functions that compiled to valid native code.
+	var unpatched []*CompiledFunc
+	for _, cf := range res.Funcs {
+		if cf == nil || cf.IR == nil || cf.Patched || len(cf.Code) == 0 {
+			continue
+		}
+		unpatched = append(unpatched, cf)
+	}
+	if len(unpatched) > 0 {
+		// Precompute aligned offsets inside `.decmpl` and recompile at exact final VA so
+		// RIP-relative IAT/call displacements resolve straight to `.vmpiat`/`.text` in IDA!
+		secRVA := img.AlignUp(img.SizeOfImage, img.SectionAlign)
+		var buf []byte
+		for _, cf := range unpatched {
+			for len(buf)%16 != 0 {
+				buf = append(buf, 0xCC)
+			}
+			off := uint32(len(buf))
+			finalVA := img.ImageBase + uint64(secRVA+off)
+			var finalCode []byte
+			var err error
+			if cf.IR.Is64 {
+				finalCode, err = CompileX64(cf.IR, finalVA)
+			} else {
+				finalCode, err = CompileX86(cf.IR, finalVA)
+			}
+			if err != nil || len(finalCode) == 0 {
+				finalCode = cf.Code
+			}
+			shadowOffsets[cf.IR.EntryRVA] = off
+			buf = append(buf, finalCode...)
+			buf = append(buf, 0xCC) // separator
+			shadowCount++
+		}
+		if len(buf) > 0 {
+			decmplRVA, _ = img.AppendSection(".decmpl", buf, pe.SCN_CNT_CODE|pe.SCN_MEM_EXECUTE|pe.SCN_MEM_READ)
+		}
+	}
+
+	if len(res.PseudocodeText) > 0 {
+		data := append([]byte(res.PseudocodeText), 0)
+		pseudoRVA, _ = img.AppendSection(".pseudo", data, pe.SCN_CNT_INIT_DATA|pe.SCN_MEM_READ)
+	}
+	return decmplRVA, pseudoRVA, shadowOffsets, shadowCount
 }
 
 func filterCandidates(img *pe.Image, vmpInfo pe.VMPSectionInfo, cands []CandidateFunc, filterRVAs []uint32) []CandidateFunc {

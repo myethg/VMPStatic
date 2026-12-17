@@ -10,11 +10,11 @@ import (
 const (
 	// Maximum reachable basic blocks per function to prevent runaway exploration
 	// on pathological or obfuscated jump tables.
-	cfgMaxBlocks = 256
+	cfgMaxBlocks = 512
 	// Step budget per basic block trace (handles C=100 LUT handlers comfortably).
 	cfgMaxStepsPerBlock = 350_000
 	// Maximum inline external calls chained inside a single basic block.
-	cfgMaxCallsPerBlock = 32
+	cfgMaxCallsPerBlock = 128
 )
 
 // cfgBlockKey uniquely identifies a lifted CFG basic block in the worklist:
