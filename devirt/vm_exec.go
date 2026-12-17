@@ -650,6 +650,24 @@ func (s *ExecState) isVMPVA(va uint64) bool {
 	return idx >= 0 && s.VMPSet[idx]
 }
 
+// isIATSlotVA returns true if va addresses a PE Import Address Table slot (e.g. inside .vmpiat/.idata).
+func (s *ExecState) isIATSlotVA(va uint64) bool {
+	if s.Img == nil || !s.Img.InImage(va) {
+		return false
+	}
+	rva := uint32(va - s.Img.ImageBase)
+	iatDir := s.Img.DataDirs[pe.DirIAT]
+	if iatDir.RVA != 0 && iatDir.Size > 0 && rva >= iatDir.RVA && rva < iatDir.RVA+iatDir.Size {
+		return true
+	}
+	for _, imp := range s.Img.Imports {
+		if imp.IATRVA == rva {
+			return true
+		}
+	}
+	return false
+}
+
 // isInternalVMStack returns true if addr is inside the VM's private stack/context frame
 // (below function-entry RSP/ESP and above the pointer-arg scratch region).
 func (s *ExecState) isInternalVMStack(addr uint64) bool {
@@ -880,12 +898,33 @@ func (s *ExecState) readMemRaw(addrConc uint64, sz uint8, seg uint8, symPtr bool
 		addrSym = addrSymOpt[0]
 	}
 
-	// Segment-prefixed reads (e.g., fs:[0x30], gs:[0x60]) are always explicit ELoad.
+	// Segment-prefixed reads (e.g., fs:[0x30], gs:[0x60]) are always explicit ELoad,
+	// with plausible synthetic concrete TEB/PEB pointers so PEB/TLS reads in VMP code don't null-deref!
 	if seg == x86.SegFS || seg == x86.SegGS {
 		if addrSym == ExprInvalid {
 			addrSym = s.Arena.Const(s.WordBits, addrConc)
 		}
-		return SymVal{Conc: conc, Sym: s.Arena.Load(bitsW, addrSym, seg)}
+		segConc := conc
+		if s.Is64 && seg == x86.SegGS {
+			switch addrConc {
+			case 0x30: // TEB.Self
+				segConc = 0x60000000
+			case 0x58: // TEB.ThreadLocalStoragePointer
+				segConc = 0x60004000
+			case 0x60: // TEB.ProcessEnvironmentBlock (PEB)
+				segConc = 0x60002000
+			}
+		} else if !s.Is64 && seg == x86.SegFS {
+			switch addrConc {
+			case 0x18: // TEB.Self
+				segConc = 0x60000000
+			case 0x2C: // TEB.ThreadLocalStoragePointer
+				segConc = 0x60004000
+			case 0x30: // TEB.ProcessEnvironmentBlock (PEB)
+				segConc = 0x60002000
+			}
+		}
+		return SymVal{Conc: segConc, Sym: s.Arena.Load(bitsW, addrSym, seg)}
 	}
 
 	// 1. Exact or sub-slice symbolic match in SymMem (covers VMContext, VSP, and local stack spills).
@@ -1870,8 +1909,24 @@ func (s *ExecState) TraceBlock(maxSteps int) *BlockTrace {
 			return finish(ExitRet, nil)
 		}
 
-		// 2. Check for external/unmapped call target (e.g. direct jump/call to synthetic IAT or unresolved external).
+		// 2. Check for external/unmapped call target (e.g. direct jump/call to synthetic WinEnv IAT
+		//    stub inside mutated VMP code like `0x7ff0...`, or indirect call to a `.vmpiat` Hint/Name RVA).
 		if !s.Img.InImage(pc) {
+			// Check if a valid return address inside the PE image sits on top of the stack:
+			// in that case, control transferred through a VMP-internal IAT thunk (e.g. `call .7Je_thunk`
+			// returning via `ret` into WinEnv's synthetic `0x7ff0...` API stubVA) or a `call [vmpiat]`
+			// slot! Emit a clean StmtCall and continue lifting seamlessly at the return address!
+			retSlot := s.readConcMem(s.Regs[x86.RSP].Conc, s.WordSize)
+			if retSlot != 0 && (retSlot == s.Roles.RetSentinel || s.Img.InImage(retSlot)) &&
+				(pc >= 0x7000_0000 && pc != s.Roles.RetSentinel) {
+				s.popSym()
+				return s.emitCallExit(tr, retSlot, pc, ExprInvalid, ExprInvalid, true)
+			}
+			// Also check tail-call to external WinEnv API stub (return address == RetSentinel already on stack!).
+			if retSlot == s.Roles.RetSentinel && pc >= 0x7000_0000 {
+				s.popSym()
+				return s.emitCallExit(tr, retSlot, pc, ExprInvalid, ExprInvalid, true)
+			}
 			return finish(ExitError, fmt.Errorf("execution left PE image to 0x%x", pc))
 		}
 
@@ -1986,6 +2041,7 @@ func (s *ExecState) TraceBlock(maxSteps int) *BlockTrace {
 			var targetConc uint64
 			var indAddr, indVal ExprID
 			isDirect := false
+			isMemIAT := false
 			if inst.Ops[0].Kind == x86.OperRel {
 				targetConc = uint64(int64(nextPC) + inst.Ops[0].Disp)
 				isDirect = true
@@ -1994,6 +2050,11 @@ func (s *ExecState) TraceBlock(maxSteps int) *BlockTrace {
 				val := s.readMem(ea.Conc, ea.Sym, s.WordSize, inst.Ops[0].Seg)
 				targetConc = val.Conc
 				indAddr = ea.Sym
+				// Indirect call through an IAT slot (e.g. `call [rip+disp]` targeting `.vmpiat` / `.idata` / `.rdata`)
+				// is ALWAYS an external API call, never a local VM helper!
+				if s.isIATSlotVA(ea.Conc) {
+					isMemIAT = true
+				}
 			} else {
 				v := s.readOp(inst.Ops[0], nextPC, inst.AddrSize)
 				targetConc = v.Conc
@@ -2001,8 +2062,8 @@ func (s *ExecState) TraceBlock(maxSteps int) *BlockTrace {
 			}
 
 			// Inline if: (a) call nextPC (PIC), (b) inside VMP or targeting VMP (entry stub / helper),
-			// or (c) we haven't entered VM yet on a Virt/Ultra entry stub.
-			isLocalStub := targetConc == nextPC || s.isVMPVA(targetConc) || s.InVM || (isVirtLike && s.HandlerCount == 0 && s.isVMPVA(pc))
+			// or (c) we haven't entered VM yet on a Virt/Ultra entry stub — EXCEPT indirect IAT calls!
+			isLocalStub := !isMemIAT && (targetConc == nextPC || s.isVMPVA(targetConc) || s.InVM || (isVirtLike && s.HandlerCount == 0 && s.isVMPVA(pc)))
 			if !isLocalStub {
 				return s.emitCallExit(tr, nextPC, targetConc, indAddr, indVal, isDirect)
 			}
@@ -2025,20 +2086,27 @@ func (s *ExecState) TraceBlock(maxSteps int) *BlockTrace {
 			// or genuine symbolic indirect jump!
 			var target SymVal
 			var indAddr ExprID
+			var memEA uint64
 			if inst.Ops[0].Kind == x86.OperMem {
 				ea := s.calcEA(inst.Ops[0], nextPC, inst.AddrSize)
+				memEA = ea.Conc
 				target = s.readMem(ea.Conc, ea.Sym, s.WordSize, inst.Ops[0].Seg)
 				indAddr = ea.Sym
 			} else {
 				target = s.readOp(inst.Ops[0], nextPC, inst.AddrSize)
 			}
-			if !s.InVM && !s.isVMPVA(pc) && !s.isVMPVA(target.Conc) {
-				// Tail-call through IAT or symbolic indirect jump in native/mutated code.
-				if indAddr != ExprInvalid && !s.Img.InImage(target.Conc) {
+			if !s.InVM && !s.isVMPVA(target.Conc) {
+				// Tail-call through IAT slot (`jmp [iat]`) or external WinEnv stub (`0x7ff0...`).
+				if indAddr != ExprInvalid && (s.isIATSlotVA(memEA) || !s.Img.InImage(target.Conc)) {
 					return s.emitCallExit(tr, s.Roles.RetSentinel, 0, indAddr, ExprInvalid, false)
 				}
-				if _, isConst := s.Arena.IsConst(target.Sym); !isConst {
-					return finish(ExitIndirect, fmt.Errorf("symbolic indirect jmp at 0x%x: %s", pc, s.Arena.Format(target.Sym)))
+				if !s.Img.InImage(target.Conc) && target.Conc >= 0x7000_0000 {
+					return s.emitCallExit(tr, s.Roles.RetSentinel, target.Conc, ExprInvalid, target.Sym, true)
+				}
+				if !s.isVMPVA(pc) {
+					if _, isConst := s.Arena.IsConst(target.Sym); !isConst {
+						return finish(ExitIndirect, fmt.Errorf("symbolic indirect jmp at 0x%x: %s", pc, s.Arena.Format(target.Sym)))
+					}
 				}
 			}
 			lastWasIndirect = true
@@ -3377,8 +3445,9 @@ func (s *ExecState) stepDual(inst x86.Inst, pc, nextPC uint64) error {
 		s.PC = nextPC
 
 	case x86.OpMOVDQU, x86.OpMOVDQA, x86.OpMOVUPS, x86.OpMOVAPS, x86.OpMOVQ, x86.OpMOVD,
+		x86.OpMOVSD, x86.OpMOVSS, x86.OpPCMPEQB, x86.OpPMOVMSKB,
 		x86.OpPXOR, x86.OpPOR, x86.OpPAND, x86.OpPANDN, x86.OpLDMXCSR, x86.OpSTMXCSR:
-		// Basic SSE concrete preservation for VMP junk/save-restore.
+		// Basic SSE concrete preservation for VMP junk/save-restore & C++ scalar float/mem copies.
 		s.stepBasicSSE(inst, nextPC, addrSz)
 		s.PC = nextPC
 
@@ -3807,7 +3876,8 @@ func (s *ExecState) stepBasicSSE(inst x86.Inst, nextPC uint64, addrSz uint8) {
 		return [2]uint64{}
 	}
 	switch inst.Op {
-	case x86.OpMOVDQU, x86.OpMOVDQA, x86.OpMOVUPS, x86.OpMOVAPS, x86.OpMOVQ, x86.OpMOVD:
+	case x86.OpMOVDQU, x86.OpMOVDQA, x86.OpMOVUPS, x86.OpMOVAPS, x86.OpMOVQ, x86.OpMOVD,
+		x86.OpMOVSD, x86.OpMOVSS:
 		v := readXMMOp(inst.Ops[1])
 		if isXMM(inst.Ops[0]) {
 			s.XMM[inst.Ops[0].Reg-x86.XMM0] = v
@@ -3822,6 +3892,36 @@ func (s *ExecState) stepBasicSSE(inst x86.Inst, nextPC uint64, addrSz uint8) {
 		} else if inst.Ops[0].Kind == x86.OperReg {
 			sz := inst.Ops[0].Size
 			s.writeReg(inst.Ops[0].Reg, sz, SymVal{Conc: v[0], Sym: s.Arena.Const(sz*8, v[0])})
+		}
+	case x86.OpPCMPEQB:
+		if isXMM(inst.Ops[0]) {
+			a := s.XMM[inst.Ops[0].Reg-x86.XMM0]
+			b := readXMMOp(inst.Ops[1])
+			var r [2]uint64
+			for lane := 0; lane < 2; lane++ {
+				for byteIdx := uint(0); byteIdx < 8; byteIdx++ {
+					ba := (a[lane] >> (byteIdx * 8)) & 0xFF
+					bb := (b[lane] >> (byteIdx * 8)) & 0xFF
+					if ba == bb {
+						r[lane] |= 0xFF << (byteIdx * 8)
+					}
+				}
+			}
+			s.XMM[inst.Ops[0].Reg-x86.XMM0] = r
+		}
+	case x86.OpPMOVMSKB:
+		if inst.Ops[0].Kind == x86.OperReg && isXMM(inst.Ops[1]) {
+			v := s.XMM[inst.Ops[1].Reg-x86.XMM0]
+			var mask uint64
+			for byteIdx := uint(0); byteIdx < 8; byteIdx++ {
+				if ((v[0] >> (byteIdx*8 + 7)) & 1) != 0 {
+					mask |= 1 << byteIdx
+				}
+				if ((v[1] >> (byteIdx*8 + 7)) & 1) != 0 {
+					mask |= 1 << (byteIdx + 8)
+				}
+			}
+			s.writeReg(inst.Ops[0].Reg, 4, SymVal{Conc: mask, Sym: s.Arena.Const(32, mask)})
 		}
 	case x86.OpPXOR:
 		if isXMM(inst.Ops[0]) {

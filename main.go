@@ -170,19 +170,20 @@ func printBanner() {
 }
 
 type cliConfig struct {
-	inputPath      string
-	outputPath     string
-	noIAT          bool
-	enableDevirt   bool
-	devirtDumpPath string
-	devirtAsm      bool
-	devirtFuncs    []uint32
-	keepVMP        bool
-	stripVMP       bool
-	workers        int
-	verbose        bool
-	noColor        bool
-	showHelp       bool
+	inputPath        string
+	outputPath       string
+	noIAT            bool
+	enableDevirt     bool
+	devirtDumpPath   string
+	devirtPseudoPath string
+	devirtAsm        bool
+	devirtFuncs      []uint32
+	keepVMP          bool
+	stripVMP         bool
+	workers          int
+	verbose          bool
+	noColor          bool
+	showHelp         bool
 }
 
 func printUsage() {
@@ -192,7 +193,8 @@ func printUsage() {
 
 %sFlags:%s
   %s--no-iat%s                 Skip automatic IAT and OEP repair (enabled by default)
-  %s--devirt%s                 Enable static auto-devirtualizer / de-mutator (.devirt patching)
+  %s--devirt%s                 Enable static auto-devirtualizer / de-mutator (.devirt patching + auto .c pseudocode)
+  %s--devirt-pseudo <path>%s   Write IDA/Hex-Rays-style C pseudocode to <path> ('-' for stdout; auto-saved with --devirt)
   %s--devirt-dump <path>%s     Write lifted VMIL SSA IR report to <path> ('-' for stdout)
   %s--devirt-asm%s             Print disassembled native code for devirtualized functions
   %s--devirt-funcs <rvas>%s    Comma-separated hex function RVAs to target (e.g. 0x1000,0x1030)
@@ -205,7 +207,7 @@ func printUsage() {
 `,
 		cBold+cWhite, cReset,
 		cBold+cWhite, cReset,
-		cCyan, cReset, cCyan, cReset, cCyan, cReset, cCyan, cReset, cCyan, cReset,
+		cCyan, cReset, cCyan, cReset, cCyan, cReset, cCyan, cReset, cCyan, cReset, cCyan, cReset,
 		cCyan, cReset, cCyan, cReset, cCyan, cReset, cCyan, cReset, cCyan, cReset, cCyan, cReset)
 }
 
@@ -243,6 +245,16 @@ func parseCLI(args []string) (*cliConfig, error) {
 			cfg.devirtDumpPath = args[i]
 		case strings.HasPrefix(arg, "--devirt-dump="):
 			cfg.devirtDumpPath = strings.TrimPrefix(arg, "--devirt-dump=")
+		case arg == "--devirt-pseudo" || arg == "--pseudo":
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("--devirt-pseudo requires a path argument (or '-' for stdout)")
+			}
+			i++
+			cfg.devirtPseudoPath = args[i]
+		case strings.HasPrefix(arg, "--devirt-pseudo="):
+			cfg.devirtPseudoPath = strings.TrimPrefix(arg, "--devirt-pseudo=")
+		case strings.HasPrefix(arg, "--pseudo="):
+			cfg.devirtPseudoPath = strings.TrimPrefix(arg, "--pseudo=")
 		case arg == "--devirt-funcs":
 			if i+1 >= len(args) {
 				return nil, fmt.Errorf("--devirt-funcs requires a comma-separated list of hex RVAs")
@@ -306,6 +318,16 @@ func defaultOutputPath(in string) string {
 		}
 	}
 	return in + "_unpacked"
+}
+
+func defaultPseudoPath(outPE string) string {
+	lower := strings.ToLower(outPE)
+	for _, ext := range []string{".exe", ".dll", ".sys"} {
+		if strings.HasSuffix(lower, ext) {
+			return outPE[:len(outPE)-len(ext)] + "_devirt.c"
+		}
+	}
+	return outPE + "_devirt.c"
 }
 
 func parseHexRVAs(s string) ([]uint32, error) {
@@ -499,17 +521,30 @@ func main() {
 	}
 
 	// Stage 4: Static Auto Devirtualizer / De-Mutator
-	runDevirt := cfg.enableDevirt || cfg.devirtDumpPath != "" || cfg.devirtAsm || len(cfg.devirtFuncs) > 0
+	runDevirt := cfg.enableDevirt || cfg.devirtDumpPath != "" || cfg.devirtPseudoPath != "" || cfg.devirtAsm || len(cfg.devirtFuncs) > 0
 	var devirtRes *devirt.Result
 	devirtPct := 0.0
 	if runDevirt {
 		tDevirt := time.Now()
+		// Build StubVA -> "DLL!API" map from WinEnv so VMP-internal IAT thunks resolve to real names in pseudocode!
+		var stubNames map[uint64]string
+		if unpackRes != nil && unpackRes.WinEnv != nil && len(unpackRes.WinEnv.StubToAPI) > 0 {
+			stubNames = make(map[uint64]string, len(unpackRes.WinEnv.StubToAPI))
+			for va, api := range unpackRes.WinEnv.StubToAPI {
+				if api.ByOrdinal || api.Name == "" {
+					stubNames[va] = fmt.Sprintf("%s!#%d", api.DLL, api.Ordinal)
+				} else {
+					stubNames[va] = fmt.Sprintf("%s!%s", api.DLL, api.Name)
+				}
+			}
+		}
 		ui.Progress("DEVIRT", 5, fmt.Sprintf("Discovering virtualized/mutated functions (%d workers)...", cfg.workers), cYellow)
 		devirtRes, err = devirt.Run(workImg, vmpInfo, devirt.Options{
 			EnablePatch: cfg.enableDevirt,
 			FilterRVAs:  cfg.devirtFuncs,
 			Workers:     cfg.workers,
 			Verbose:     cfg.verbose,
+			StubNames:   stubNames,
 			OnProgress: func(done, total, verified, patched int, rva uint32, kind devirt.FuncKind) {
 				pct := 100.0 * float64(done) / float64(maxInt(total, 1))
 				ui.Progress("DEVIRT", pct, fmt.Sprintf("funcs %d/%d │ verified=%d │ last=%s@0x%X",
@@ -532,6 +567,24 @@ func main() {
 					cGreen+cBold, devirtRes.Verified, cReset,
 					cGreen+cBold, devirtRes.Patched, cReset,
 					cDim+time.Since(tDevirt).Round(time.Millisecond).String()+cReset))
+
+			// Emit Hex-Rays / IDA-style C pseudocode automatically whenever --devirt or --devirt-pseudo is used!
+			pseudoPath := cfg.devirtPseudoPath
+			if pseudoPath == "" && cfg.enableDevirt && devirtRes.Discovered > 0 {
+				pseudoPath = defaultPseudoPath(cfg.outputPath)
+			}
+			if pseudoPath != "" && devirtRes.PseudocodeText != "" {
+				if pseudoPath == "-" {
+					fmt.Print(devirtRes.PseudocodeText)
+				} else {
+					if werr := os.WriteFile(pseudoPath, []byte(devirtRes.PseudocodeText), 0644); werr != nil {
+						fmt.Fprintf(os.Stderr, "%s[ERROR]%s Writing pseudocode %q: %v\n", cBold+cRed, cReset, pseudoPath, werr)
+						os.Exit(1)
+					}
+					ui.Info("PSEUDO", cGreen, fmt.Sprintf("Wrote IDA-style C pseudocode to %s%s%s (%s, %d funcs)",
+						cWhite, pseudoPath, cReset, formatBytes(int64(len(devirtRes.PseudocodeText))), devirtRes.Lifted))
+				}
+			}
 
 			if cfg.devirtDumpPath != "" {
 				if cfg.devirtDumpPath == "-" {

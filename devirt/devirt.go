@@ -22,24 +22,26 @@ type CompiledFunc struct {
 
 // Options configures the static devirtualizer pipeline.
 type Options struct {
-	EnablePatch bool     // emit .devirt section & patch verified functions
-	FilterRVAs  []uint32 // optional specific function RVAs to target
-	Workers     int      // parallel goroutines (default runtime.NumCPU())
+	EnablePatch bool              // emit .devirt section & patch verified functions
+	FilterRVAs  []uint32          // optional specific function RVAs to target
+	Workers     int               // parallel goroutines (default runtime.NumCPU())
 	Verbose     bool
+	StubNames   map[uint64]string // optional WinEnv StubVA -> "dll!api" map for pseudocode/IR reports
 	// Optional live progress callback invoked as each candidate finishes (done, total, verified, patched, lastRVA, kind).
 	OnProgress func(done, total, verified, patched int, rva uint32, kind FuncKind)
 }
 
 // Result summarizes a devirt.Run execution over a PE image.
 type Result struct {
-	Discovered   int
-	Lifted       int
-	Complete     int
-	Verified     int
-	Patched      int
-	DevirtSecRVA uint32
-	Funcs        []*CompiledFunc
-	ReportText   string
+	Discovered     int
+	Lifted         int
+	Complete       int
+	Verified       int
+	Patched        int
+	DevirtSecRVA   uint32
+	Funcs          []*CompiledFunc
+	ReportText     string
+	PseudocodeText string
 }
 
 // Run executes the full parallel static devirtualization pipeline:
@@ -156,6 +158,7 @@ func Run(img *pe.Image, vmpInfo pe.VMPSectionInfo, opts Options) (*Result, error
 	}
 
 	res.ReportText = FormatReport(irFuncs, img)
+	res.PseudocodeText = FormatPseudocode(irFuncs, img, opts.StubNames)
 	return res, nil
 }
 

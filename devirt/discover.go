@@ -103,6 +103,8 @@ func Discover(img *pe.Image, vmpInfo pe.VMPSectionInfo, filterRVAs []uint32) []C
 
 	// 2. x64 .pdata RUNTIME_FUNCTION.BeginAddress entries (exact function starts on PE32+!).
 	pdataEnd := make(map[uint32]uint32, 64)
+	type pdataSpan struct{ lo, hi uint32 }
+	var allPdataSpans []pdataSpan
 	if img.Is64 {
 		exc := img.DataDirs[pe.DirException]
 		if exc.RVA != 0 && exc.Size >= 12 {
@@ -114,10 +116,23 @@ func Discover(img *pe.Image, vmpInfo pe.VMPSectionInfo, filterRVAs []uint32) []C
 					if beginRVA != 0 && endRVA > beginRVA && isInOrigExecRVA(beginRVA) {
 						addSig(beginRVA, sigPdata)
 						pdataEnd[beginRVA] = endRVA
+						allPdataSpans = append(allPdataSpans, pdataSpan{lo: beginRVA, hi: endRVA})
 					}
 				}
 			}
 		}
+		sort.Slice(allPdataSpans, func(i, j int) bool { return allPdataSpans[i].lo < allPdataSpans[j].lo })
+	}
+	inAnyPdataBody := func(rva uint32) bool {
+		if len(allPdataSpans) == 0 {
+			return false
+		}
+		// Binary search for the rightmost RUNTIME_FUNCTION with lo < rva.
+		idx := sort.Search(len(allPdataSpans), func(i int) bool { return allPdataSpans[i].lo >= rva }) - 1
+		if idx >= 0 && rva > allPdataSpans[idx].lo && rva < allPdataSpans[idx].hi {
+			return true
+		}
+		return false
 	}
 
 	// 3. PE Export Directory function RVAs.
@@ -269,8 +284,9 @@ func Discover(img *pe.Image, vmpInfo pe.VMPSectionInfo, filterRVAs []uint32) []C
 	for _, rva := range rvas {
 		sig := signals[rva]
 		// High-confidence signals (.pdata, export, TLS, OEP) are never dropped by heuristics,
-		// except if strictly inside another confirmed .pdata function body and NOT themselves in .pdata.
-		if (sig&sigPdata) == 0 && inOccupied(rva) {
+		// except if strictly inside ANY x64 .pdata RUNTIME_FUNCTION body (e.g. VMP trampoline
+		// islands or overwritten garbage inside another function) and NOT themselves a .pdata start.
+		if (sig&sigPdata) == 0 && (inOccupied(rva) || inAnyPdataBody(rva)) {
 			continue
 		}
 
