@@ -2470,6 +2470,52 @@ func decode0F(code []byte, pos int, is64 bool, has66 bool, rep uint8, seg uint8,
 		ins.Len = uint8(np + 1)
 		return ins
 
+	case 0x12, 0x13, 0x14, 0x15, 0x16, 0x17: // MOVLPS/MOVHPS/UNPCKLPS/UNPCKHPS
+		reg, rm, np, ok := parseModRM(code, pos, is64, addrSize, seg, hasRex, rexR, rexX, rexB, 16, true)
+		if !ok {
+			return Inst{}
+		}
+		ins.Op = OpNOP
+		ins.OpSize = 16
+		ins.NumOps = 2
+		ins.Ops[0] = makeXMMOp(reg, 16)
+		ins.Ops[1] = rm
+		ins.Len = uint8(np)
+		return ins
+
+	case 0x62, 0x6C, 0x6D, 0xD4, 0xD5: // PUNPCKLDQ / PUNPCKLQDQ / PUNPCKHQDQ / PADDQ / PMULLW
+		reg, rm, np, ok := parseModRM(code, pos, is64, addrSize, seg, hasRex, rexR, rexX, rexB, 16, true)
+		if !ok {
+			return Inst{}
+		}
+		ins.Op = OpNOP
+		ins.OpSize = 16
+		ins.NumOps = 2
+		ins.Ops[0] = makeXMMOp(reg, 16)
+		ins.Ops[1] = rm
+		ins.Len = uint8(np)
+		return ins
+
+	case 0x51, 0x52, 0x53, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x5F,
+		0x2A, 0x2C, 0x2D, 0x2E, 0x2F, 0xC2: // SSE scalar/packed FP arithmetic & conversions (MULSS/ADDSS/SUBSS/DIVSS/COMISS/CVT*/CMPSS)
+		reg, rm, np, ok := parseModRM(code, pos, is64, addrSize, seg, hasRex, rexR, rexX, rexB, 16, true)
+		if !ok {
+			return Inst{}
+		}
+		if op2 == 0xC2 {
+			if np >= n {
+				return Inst{}
+			}
+			np++
+		}
+		ins.Op = OpNOP
+		ins.OpSize = 16
+		ins.NumOps = 2
+		ins.Ops[0] = makeXMMOp(reg, 16)
+		ins.Ops[1] = rm
+		ins.Len = uint8(np)
+		return ins
+
 	case 0x77: // EMMS
 		ins.Op = OpNOP
 		ins.Len = uint8(pos)

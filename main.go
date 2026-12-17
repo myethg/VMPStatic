@@ -395,7 +395,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Stage 1: Parse PE & classify VMP sections
+	// Stage 1: Parse PE & check if this is a PyInstaller bundle wrapping embedded VMP payloads!
 	ui.Progress("ANALYZE", 15, fmt.Sprintf("Parsing PE headers (%s)...", formatBytes(int64(len(raw)))), cCyan)
 	img, err := pe.Parse(raw)
 	if err != nil {
@@ -404,9 +404,61 @@ func main() {
 	}
 	vmpInfo := img.ClassifyVMP()
 
+	if len(vmpInfo.VMPIndices) == 0 && !vmpInfo.HasPacker && !vmpInfo.HasImportProt {
+		if isPyI, payloads := unpack.ExtractPyInstallerVMPPayloads(raw); isPyI && len(payloads) > 0 {
+			ui.FinishStage("ANALYZE", true, 100, fmt.Sprintf("%s%s%s  PyInstaller Bundle │ %s │ Found %s%d%s embedded VMP payload(s)!",
+				cBold+cWhite, filepath.Base(cfg.inputPath), cReset, formatBytes(int64(len(raw))),
+				cGreen+cBold, len(payloads), cReset))
+			outDir := strings.TrimSuffix(cfg.outputPath, filepath.Ext(cfg.outputPath)) + "_extracted"
+			if mkErr := os.MkdirAll(outDir, 0755); mkErr != nil {
+				fmt.Fprintf(os.Stderr, "%s[ERROR]%s mkdir %q: %v\n", cBold+cRed, cReset, outDir, mkErr)
+				os.Exit(1)
+			}
+			for pi, pl := range payloads {
+				safe := strings.NewReplacer("\\", "_", "/", "_", " ", "_").Replace(pl.Name)
+				ext := ".exe"
+				if pImg, pErr := pe.Parse(pl.Data); pErr == nil && pImg.IsDLL {
+					ext = ".dll"
+				}
+				base := strings.TrimSuffix(safe, filepath.Ext(safe))
+				subOut := filepath.Join(outDir, base+"_recovered"+ext)
+				ui.Info("PAYLOAD", cCyan, fmt.Sprintf("[%d/%d] Processing embedded VMP target %s%s%s (%s) → %s",
+					pi+1, len(payloads), cBold+cWhite, pl.Name, cReset, formatBytes(int64(len(pl.Data))), subOut))
+				subCfg := *cfg
+				subCfg.inputPath = pl.Name
+				subCfg.outputPath = subOut
+				subCfg.devirtDumpPath = ""
+				subCfg.devirtPseudoPath = ""
+				subCfg.idaScriptPath = ""
+				if pErr := processPEBytes(&subCfg, pl.Data, ui); pErr != nil {
+					fmt.Fprintf(os.Stderr, "%s[WARN]%s Payload %s failed: %v\n", cBold+cYellow, cReset, pl.Name, pErr)
+				}
+			}
+			return
+		}
+	}
+
+	if err := processPEBytes(cfg, raw, ui); err != nil {
+		fmt.Fprintf(os.Stderr, "\n%s[ERROR]%s %v\n", cBold+cRed, cReset, err)
+		os.Exit(1)
+	}
+	_ = tStart
+}
+
+func processPEBytes(cfg *cliConfig, raw []byte, ui *uiPrinter) error {
+	tStart := time.Now()
+	img, err := pe.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("failed parsing PE %q: %w", cfg.inputPath, err)
+	}
+	vmpInfo := img.ClassifyVMP()
+
 	arch := "x86 (PE32)"
 	if img.Is64 {
 		arch = "x64 (PE32+)"
+	}
+	if img.IsDLL {
+		arch += " DLL"
 	}
 	var vmpNames []string
 	for _, idx := range vmpInfo.VMPIndices {
@@ -488,8 +540,7 @@ func main() {
 		},
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "\n%s[ERROR]%s Unpacking failed: %v\n", cBold+cRed, cReset, err)
-		os.Exit(1)
+		return fmt.Errorf("unpacking failed: %w", err)
 	}
 	workImg := unpackRes.Image
 	vmpInfo = unpackRes.VMPInfo
@@ -691,13 +742,11 @@ func main() {
 		ClearDynamicBaseIfNoReloc: true,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "\n%s[ERROR]%s Serializing output PE: %v\n", cBold+cRed, cReset, err)
-		os.Exit(1)
+		return fmt.Errorf("serializing output PE: %w", err)
 	}
 
 	if err := os.WriteFile(cfg.outputPath, outBytes, 0755); err != nil {
-		fmt.Fprintf(os.Stderr, "\n%s[ERROR]%s Writing %q: %v\n", cBold+cRed, cReset, cfg.outputPath, err)
-		os.Exit(1)
+		return fmt.Errorf("writing %q: %w", cfg.outputPath, err)
 	}
 	ui.FinishStage("REBUILD", true, 100, fmt.Sprintf("wrote %s%s%s (%s, strippedVMP=%d)",
 		cWhite+cBold, cfg.outputPath, cReset, formatBytes(int64(len(outBytes))), len(stripIndices)))
@@ -705,6 +754,7 @@ func main() {
 	// Final Colorful Recovery Summary Card
 	totalElapsed := time.Since(tStart).Round(time.Millisecond)
 	printSummaryCard(cfg, raw, outBytes, workImg, unpackRes, iatRes, devirtRes, unpackPct, iatRecoveryPct, devirtPct, len(stripIndices), totalElapsed)
+	return nil
 }
 
 func printSummaryCard(

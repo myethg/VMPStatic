@@ -1930,20 +1930,12 @@ func (s *ExecState) TraceBlock(maxSteps int) *BlockTrace {
 		}
 
 		// 2. Check for external/unmapped call target (e.g. direct jump/call to synthetic WinEnv IAT
-		//    stub inside mutated VMP code like `0x7ff0...`, or indirect call to a `.vmpiat` Hint/Name RVA).
+		//    stub inside mutated VMP code like `0x7ff0...`, or indirect call to a `.vmpiat` Hint/Name RVA,
+		//    or indirect vtable/function-pointer call that concretely evaluated to 0/small seed!).
 		if !s.Img.InImage(pc) {
-			// Check if a valid return address inside the PE image sits on top of the stack:
-			// in that case, control transferred through a VMP-internal IAT thunk (e.g. `call .7Je_thunk`
-			// returning via `ret` into WinEnv's synthetic `0x7ff0...` API stubVA) or a `call [vmpiat]`
-			// slot! Emit a clean StmtCall and continue lifting seamlessly at the return address!
 			retSlot := s.readConcMem(s.Regs[x86.RSP].Conc, s.WordSize)
 			if retSlot != 0 && (retSlot == s.Roles.RetSentinel || s.Img.InImage(retSlot)) &&
-				(pc >= 0x7000_0000 && pc != s.Roles.RetSentinel) {
-				s.popSym()
-				return s.emitCallExit(tr, retSlot, pc, ExprInvalid, ExprInvalid, true)
-			}
-			// Also check tail-call to external WinEnv API stub (return address == RetSentinel already on stack!).
-			if retSlot == s.Roles.RetSentinel && pc >= 0x7000_0000 {
+				pc != s.Roles.RetSentinel {
 				s.popSym()
 				return s.emitCallExit(tr, retSlot, pc, ExprInvalid, ExprInvalid, true)
 			}
@@ -2018,13 +2010,14 @@ func (s *ExecState) TraceBlock(maxSteps int) *BlockTrace {
 		// 5. Handle control-flow terminators that split CFG blocks.
 		switch inst.Op {
 		case x86.OpSYSCALL:
-		// Direct inline `syscall` instruction (used in VMP anti-debug / spoofer direct syscalls).
-		// Model as an opaque syscall returning an unknown value in RAX so CFG lifting continues!
-		s.writeReg(x86.RAX, 8, SymVal{Conc: 0, Sym: s.Arena.Const(64, 0)})
-		s.PC = nextPC
+			// Direct inline `syscall` instruction (used in VMP anti-debug / spoofer direct syscalls).
+			s.writeReg(x86.RAX, 8, SymVal{Conc: 0, Sym: s.Arena.Const(64, 0)})
+			s.PC = nextPC
+			s.TotalSteps++
+			continue
 
-	case x86.OpINT3, x86.OpUD2:
-			// MSVC/VMP unreachable noreturn trap (e.g. __fastfail / failed security cookie / throw).
+		case x86.OpINT3, x86.OpUD2, x86.OpINT:
+			// MSVC/VMP unreachable noreturn trap (e.g. __fastfail `int 0x29`, `int3`, `ud2`).
 			// Terminate this dead trap path cleanly as ExitRet so it doesn't poison the entire CFG!
 			return finish(ExitRet, nil)
 
@@ -3484,10 +3477,22 @@ func (s *ExecState) stepDual(inst x86.Inst, pc, nextPC uint64) error {
 		s.PC = nextPC
 
 	case x86.OpMOVDQU, x86.OpMOVDQA, x86.OpMOVUPS, x86.OpMOVAPS, x86.OpMOVQ, x86.OpMOVD,
-		x86.OpMOVSD, x86.OpMOVSS, x86.OpPCMPEQB, x86.OpPMOVMSKB,
-		x86.OpPXOR, x86.OpPOR, x86.OpPAND, x86.OpPANDN, x86.OpLDMXCSR, x86.OpSTMXCSR:
-		// Basic SSE concrete preservation for VMP junk/save-restore & C++ scalar float/mem copies.
+		x86.OpMOVSD, x86.OpMOVSS, x86.OpPCMPEQB, x86.OpPCMPEQD, x86.OpPMOVMSKB,
+		x86.OpPSHUFD, x86.OpPUNPCKLBW, x86.OpPUNPCKLWD, x86.OpPSRLQ, x86.OpPSRLDQ, x86.OpPSLLQ, x86.OpPSLLDQ,
+		x86.OpPXOR, x86.OpPOR, x86.OpPAND, x86.OpPANDN, x86.OpLDMXCSR, x86.OpSTMXCSR,
+		x86.OpFXSAVE, x86.OpFXRSTOR:
+		// Basic SSE/x87 concrete preservation for VMP junk/save-restore & C++ scalar/SIMD ops.
 		s.stepBasicSSE(inst, nextPC, addrSz)
+		s.PC = nextPC
+
+	case x86.OpENTER:
+		s.pushSym(s.Regs[x86.RBP])
+		s.Regs[x86.RBP] = s.Regs[x86.RSP]
+		if inst.NumOps >= 1 && inst.Ops[0].Imm > 0 {
+			sz := inst.Ops[0].Imm
+			s.Regs[x86.RSP].Conc = s.maskAddr(s.Regs[x86.RSP].Conc - sz)
+			s.Regs[x86.RSP].Sym = s.Arena.Bin(ESub, wb, s.Regs[x86.RSP].Sym, s.Arena.Const(wb, sz))
+		}
 		s.PC = nextPC
 
 	case x86.OpSYSCALL:
@@ -3799,7 +3804,13 @@ func (s *ExecState) stepDIV(inst x86.Inst, nextPC uint64, addrSz uint8) error {
 	d := s.readOp(inst.Ops[0], nextPC, addrSz)
 	dv := d.Conc & MaskFor(w)
 	if dv == 0 {
-		return fmt.Errorf("divide by zero at 0x%x", s.PC)
+		// If the divisor is symbolic (e.g. a concrete seed or unread buffer/call return happened
+		// to evaluate to 0 along a statically explored branch), preserve the EXACT symbolic
+		// division expression (EUDiv/ESDiv) and use concrete divisor 1 so CFG lifting continues!
+		if _, isConst := s.Arena.IsConst(d.Sym); isConst {
+			return fmt.Errorf("divide by zero at 0x%x", s.PC)
+		}
+		dv = 1
 	}
 	lo := s.readReg(x86.RAX, sz)
 	hi := s.readReg(x86.RDX, sz)
@@ -3818,7 +3829,11 @@ func (s *ExecState) stepDIV(inst x86.Inst, nextPC uint64, addrSz uint8) error {
 			num := ((hi.Conc & 0xFFFFFFFF) << 32) | (lo.Conc & 0xFFFFFFFF)
 			q, r = num/dv, num%dv
 		case 64:
-			q, r = bits.Div64(hi.Conc, lo.Conc, dv)
+			if hi.Conc >= dv {
+				q, r = lo.Conc/dv, lo.Conc%dv
+			} else {
+				q, r = bits.Div64(hi.Conc, lo.Conc, dv)
+			}
 		}
 		qSym := s.Arena.Bin(EUDiv, w, lo.Sym, d.Sym)
 		rSym := s.Arena.Bin(ESub, w, lo.Sym, s.Arena.Bin(EMul, w, qSym, d.Sym))
@@ -3995,6 +4010,52 @@ func (s *ExecState) stepBasicSSE(inst x86.Inst, nextPC uint64, addrSz uint8) {
 			a := s.XMM[inst.Ops[0].Reg-x86.XMM0]
 			b := readXMMOp(inst.Ops[1])
 			s.XMM[inst.Ops[0].Reg-x86.XMM0] = [2]uint64{(^a[0]) & b[0], (^a[1]) & b[1]}
+		}
+	case x86.OpPSRLDQ:
+		if isXMM(inst.Ops[0]) && inst.NumOps >= 2 {
+			a := s.XMM[inst.Ops[0].Reg-x86.XMM0]
+			shift := inst.Ops[1].Imm
+			var r [2]uint64
+			if shift < 8 {
+				r[0] = (a[0] >> (shift * 8)) | (a[1] << ((8 - shift) * 8))
+				r[1] = a[1] >> (shift * 8)
+			} else if shift < 16 {
+				r[0] = a[1] >> ((shift - 8) * 8)
+			}
+			s.XMM[inst.Ops[0].Reg-x86.XMM0] = r
+		}
+	case x86.OpPSLLDQ:
+		if isXMM(inst.Ops[0]) && inst.NumOps >= 2 {
+			a := s.XMM[inst.Ops[0].Reg-x86.XMM0]
+			shift := inst.Ops[1].Imm
+			var r [2]uint64
+			if shift < 8 {
+				r[1] = (a[1] << (shift * 8)) | (a[0] >> ((8 - shift) * 8))
+				r[0] = a[0] << (shift * 8)
+			} else if shift < 16 {
+				r[1] = a[0] << ((shift - 8) * 8)
+			}
+			s.XMM[inst.Ops[0].Reg-x86.XMM0] = r
+		}
+	case x86.OpPSRLQ:
+		if isXMM(inst.Ops[0]) && inst.NumOps >= 2 {
+			a := s.XMM[inst.Ops[0].Reg-x86.XMM0]
+			sh := inst.Ops[1].Imm
+			if sh >= 64 {
+				s.XMM[inst.Ops[0].Reg-x86.XMM0] = [2]uint64{0, 0}
+			} else {
+				s.XMM[inst.Ops[0].Reg-x86.XMM0] = [2]uint64{a[0] >> sh, a[1] >> sh}
+			}
+		}
+	case x86.OpPSLLQ:
+		if isXMM(inst.Ops[0]) && inst.NumOps >= 2 {
+			a := s.XMM[inst.Ops[0].Reg-x86.XMM0]
+			sh := inst.Ops[1].Imm
+			if sh >= 64 {
+				s.XMM[inst.Ops[0].Reg-x86.XMM0] = [2]uint64{0, 0}
+			} else {
+				s.XMM[inst.Ops[0].Reg-x86.XMM0] = [2]uint64{a[0] << sh, a[1] << sh}
+			}
 		}
 	}
 }

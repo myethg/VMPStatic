@@ -1507,6 +1507,9 @@ func (c *CPU) execInst(ins *Inst, nextPC uint64) error {
 			c.WriteReg(RAX, 4, num/d)
 			c.WriteReg(RDX, 4, num%d)
 		case 8:
+			if c.Regs[RDX] >= d {
+				return fmt.Errorf("div overflow")
+			}
 			q, r := bits.Div64(c.Regs[RDX], c.Regs[RAX], d)
 			c.Regs[RAX] = q
 			c.Regs[RDX] = r
@@ -1525,16 +1528,25 @@ func (c *CPU) execInst(ins *Inst, nextPC uint64) error {
 		switch sz {
 		case 1:
 			num := int16(c.ReadReg(RAX, 2))
+			if int16(sd) == -1 && num == -32768 {
+				return fmt.Errorf("idiv overflow")
+			}
 			q := num / int16(sd)
 			r := num % int16(sd)
 			c.WriteReg(RAX, 1, uint64(uint8(q)))
 			c.WriteReg(AH, 1, uint64(uint8(r)))
 		case 2:
 			num := int32((uint32(c.ReadReg(RDX, 2)) << 16) | uint32(c.ReadReg(RAX, 2)))
+			if int32(sd) == -1 && num == -2147483648 {
+				return fmt.Errorf("idiv overflow")
+			}
 			c.WriteReg(RAX, 2, uint64(uint16(num/int32(sd))))
 			c.WriteReg(RDX, 2, uint64(uint16(num%int32(sd))))
 		case 4:
 			num := int64((uint64(uint32(c.ReadReg(RDX, 4))) << 32) | uint64(uint32(c.ReadReg(RAX, 4))))
+			if sd == -1 && num == -9223372036854775808 {
+				return fmt.Errorf("idiv overflow")
+			}
 			c.WriteReg(RAX, 4, uint64(uint32(num/sd)))
 			c.WriteReg(RDX, 4, uint64(uint32(num%sd)))
 		case 8:
@@ -1551,6 +1563,9 @@ func (c *CPU) execInst(ins *Inst, nextPC uint64) error {
 			ud := uint64(sd)
 			if denNeg {
 				ud = -ud
+			}
+			if hi >= ud {
+				return fmt.Errorf("idiv overflow")
 			}
 			uq, ur := bits.Div64(hi, lo, ud)
 			if numNeg != denNeg {

@@ -74,6 +74,8 @@ type Image struct {
 	Raw           []byte // original raw input file bytes (preserved untouched for MemoryProtection!)
 	Mem           []byte // flat virtual-memory image of length SizeOfImage (index = RVA)
 	Is64          bool
+	IsDLL         bool   // true if COFF FileHeader.Characteristics has IMAGE_FILE_DLL (0x2000)
+	Characteristics uint16
 	Machine       uint16
 	ImageBase     uint64
 	EntryPoint    uint32 // AddressOfEntryPoint RVA
@@ -130,6 +132,7 @@ func Parse(raw []byte) (*Image, error) {
 	machine := binary.LittleEndian.Uint16(raw[coffOff : coffOff+2])
 	numSections := binary.LittleEndian.Uint16(raw[coffOff+2 : coffOff+4])
 	optHdrSize := binary.LittleEndian.Uint16(raw[coffOff+16 : coffOff+18])
+	fileChars := binary.LittleEndian.Uint16(raw[coffOff+18 : coffOff+20])
 
 	optOff := peOff + 24
 	if uint64(optOff)+2 > uint64(len(raw)) {
@@ -274,10 +277,12 @@ func Parse(raw []byte) (*Image, error) {
 	}
 
 	img := &Image{
-		Raw:           rawCopy,
-		Mem:           mem,
-		Is64:          is64,
-		Machine:       machine,
+		Raw:             rawCopy,
+		Mem:             mem,
+		Is64:            is64,
+		IsDLL:           (fileChars & 0x2000) != 0,
+		Characteristics: fileChars,
+		Machine:         machine,
 		ImageBase:     imageBase,
 		EntryPoint:    entryPoint,
 		SectionAlign:  secAlign,

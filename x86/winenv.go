@@ -1158,11 +1158,27 @@ func (w *WinEnv) RunToOEP(maxSteps uint64) error {
 		return nil
 	}
 
-	// Push sentinel return address on stack before entering EP
+	// Setup DllMain(hModule, DLL_PROCESS_ATTACH=1, lpReserved=0) arguments when target is a PE DLL!
+	// Without fdwReason=1 (DLL_PROCESS_ATTACH), VMP's DLL entry stub skips unpacking/IAT init and
+	// immediately executes `ret` back to our sentinel return address!
+	var retSentinel uint64
 	if w.Image.Is64 {
-		w.CPU.push(0xDEAD_BEEF_0000_0000, 8)
+		retSentinel = 0xDEAD_BEEF_0000_0000
+		if w.Image.IsDLL {
+			w.CPU.Regs[RCX] = w.Image.ImageBase // hinstDLL
+			w.CPU.Regs[RDX] = 1                 // DLL_PROCESS_ATTACH
+			w.CPU.Regs[R8] = 0                  // lpvReserved
+		}
+		w.CPU.push(retSentinel, 8)
 	} else {
-		w.CPU.push(0xDEAD_BEEF, 4)
+		retSentinel = 0xDEAD_BEEF
+		if w.Image.IsDLL {
+			// x86 stdcall DllMain(hModule, fdwReason=1, lpvReserved=0)
+			w.CPU.push(0, 4)
+			w.CPU.push(1, 4)
+			w.CPU.push(uint64(uint32(w.Image.ImageBase)), 4)
+		}
+		w.CPU.push(retSentinel, 4)
 	}
 
 	w.CPU.RIP = w.Image.ImageBase + uint64(epRVA)
@@ -1186,6 +1202,12 @@ func (w *WinEnv) RunToOEP(maxSteps uint64) error {
 		pc := cpu.RIP
 		if !is64 {
 			pc &= 0xFFFFFFFF
+		}
+		if pc == retSentinel {
+			// Clean return from DllMain (e.g., DLL with no original DllMain or VMP-protected DllMain
+			// that finished unpacking & IAT initialization and returned TRUE cleanly!).
+			w.ReachedOEP = true
+			break
 		}
 		var ins *Inst
 		if pc >= imgBase && pc < imgEnd {

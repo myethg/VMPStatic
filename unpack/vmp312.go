@@ -273,6 +273,7 @@ func findCRTOEPFallback(img *pe.Image, vmpInfo pe.VMPSectionInfo) uint32 {
 	}
 	// Default MSVC x64 __security_cookie constant: 0x00002B992DDFA232 (little-endian 6 bytes: 32 A2 DF 2D 99 2B)
 	cookieSig := []byte{0x32, 0xA2, 0xDF, 0x2D, 0x99, 0x2B}
+	var mingwFallback uint32
 	for i, sec := range img.Sections {
 		if vmpSet[i] || sec.Characteristics&pe.SCN_MEM_EXECUTE == 0 {
 			continue
@@ -309,7 +310,17 @@ func findCRTOEPFallback(img *pe.Image, vmpInfo pe.VMPSectionInfo) uint32 {
 					}
 				}
 			}
+			// MinGW-w64 / GCC x64 mainCRTStartup pattern:
+			//   48 83 EC 28  sub rsp, 0x28
+			//   C7 05 ... 00 00 00 00  mov dword ptr [rip+...], 0 (__mingw_app_type = 0/1)
+			//   E8 ... call __security_init_cookie ; E9 ... jmp __tmainCRTStartup
+			if mingwFallback == 0 && off+24 <= len(code) &&
+				code[off] == 0x48 && code[off+1] == 0x83 && code[off+2] == 0xEC && code[off+3] == 0x28 &&
+				code[off+4] == 0xC7 && code[off+5] == 0x05 && code[off+10] <= 1 && code[off+11] == 0 &&
+				code[off+12] == 0 && code[off+13] == 0 && code[off+14] == 0xE8 {
+				mingwFallback = uint32(lo + off)
+			}
 		}
 	}
-	return 0
+	return mingwFallback
 }

@@ -201,9 +201,23 @@ func formatFuncPseudocode(sb *strings.Builder, fn *IRFunc, img *pe.Image, iatMap
 		}
 
 		// Collect pre-call register arguments so `call API(rcx, rdx, r8, r9)` prints like Hex-Rays!
+		// Also collapse runs of >24 consecutive StmtStores (e.g. unrolled 624-word mt19937 table init!)
+		// into a compact summary comment so the output stays crisp and AI-readable.
 		pendingRegVals := make(map[uint8]ExprID, 8)
 		callIdx := 0
+		consecStores := 0
+		suppressedStores := 0
+		flushSuppressed := func() {
+			if suppressedStores > 0 {
+				fmt.Fprintf(sb, "    // ... (%d additional consecutive memory stores collapsed — e.g. table/buffer init)\n", suppressedStores)
+				suppressedStores = 0
+			}
+		}
 		for _, st := range bb.Stmts {
+			if st.Kind != StmtStore {
+				flushSuppressed()
+				consecStores = 0
+			}
 			switch st.Kind {
 			case StmtAssign:
 				if st.DstSlot >= 0 {
@@ -220,8 +234,17 @@ func formatFuncPseudocode(sb *strings.Builder, fn *IRFunc, img *pe.Image, iatMap
 				if p.isInternalStackSpill(st.Addr) {
 					continue
 				}
+				consecStores++
+				if consecStores > 24 {
+					suppressedStores++
+					continue
+				}
 				addrStr := p.expr(st.Addr, bi == 0)
 				valStr := p.exprWithStringHint(st.Val, bi == 0)
+				if len(valStr) > 280 {
+					// Keep AI-friendly concise line for unrolled PRNG/table loops (e.g. mt19937 624-word init).
+					valStr = valStr[:260] + " /* ... */"
+				}
 				segNote := ""
 				if sn := SegName(st.Seg); sn != "" {
 					segNote = fmt.Sprintf(" /* %s: */", sn)
@@ -251,6 +274,7 @@ func formatFuncPseudocode(sb *strings.Builder, fn *IRFunc, img *pe.Image, iatMap
 				callIdx++
 			}
 		}
+		flushSuppressed()
 
 		// Compute union of registers actually live in any successor of bb.
 		var succLive uint16
@@ -732,7 +756,9 @@ func readPrintableString(img *pe.Image, va uint64) (string, bool) {
 }
 
 func (p *pseudoCtx) expr(id ExprID, useParams bool) string {
-	budget := 1200
+	// Tight budget (220 nodes / depth 14) keeps C pseudocode concise, readable, and prevents
+	// exponential formatting blowup on unrolled PRNG/table loops (like 624-step mt19937 init)!
+	budget := 220
 	return p.exprDepth(id, useParams, 0, &budget)
 }
 
@@ -740,7 +766,7 @@ func (p *pseudoCtx) exprDepth(id ExprID, useParams bool, depth int, budget *int)
 	if id == ExprInvalid || p.fn.Arena == nil {
 		return "0"
 	}
-	if depth > 28 || *budget <= 0 {
+	if depth > 14 || *budget <= 0 {
 		return "/*...*/"
 	}
 	*budget--
